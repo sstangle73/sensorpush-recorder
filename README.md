@@ -9,7 +9,7 @@ Polls the SensorPush cloud every 5 minutes, stores all readings locally in SQLit
 - **Continuous polling** — every 5 min, with 24h lookback to absorb late-published cloud data.
 - **30-day initial backfill** — first run pulls a month of history per sensor.
 - **Full schema** — temperature, humidity, barometric pressure, dewpoint, VPD, battery, RSSI, plus the gateway each sample arrived through.
-- **Wet bulb** — the temperature a wet, ventilated thermometer settles at, from each reading's temperature, RH and (on HTP sensors) its own barometer: the number for heat stress, evaporative cooling and snowmaking; see [Wet bulb](#wet-bulb).
+- **Wet bulb** — the temperature a wet, ventilated thermometer settles at, from each reading's temperature and RH, at the air pressure where the sensor is: the number for heat stress, evaporative cooling and snowmaking; see [Wet bulb](#wet-bulb).
 - **Absolute humidity** — the water actually in the air, in grains per pound (gr/lb) or g/m³, worked out from each reading's own temperature and RH; see [Absolute humidity](#absolute-humidity).
 - **Gateway tracking** — polls `/devices/gateways` alongside sensors; appends a `gateway_status` row per poll so you can answer "was the gateway online during this gap window?" after the fact.
 - **Gap analysis** — detects missing windows (interior, leading, and trailing), sparse hours, and per-gap gateway-online status. A dead sensor reports as one big trailing gap, not as 100% coverage.
@@ -70,7 +70,7 @@ It's solved from the psychrometer equation (WMO-No. 8, ventilated psychrometer) 
 - e = RH/100 · e<sub>s</sub>(T), with e<sub>s</sub> the same Magnus saturation pressure as above, over water
 - e = e<sub>s</sub>(T<sub>w</sub>) − A · p · (T − T<sub>w</sub>), A = 6.53×10⁻⁴ · (1 + 0.000944 T<sub>w</sub>) per °C
 
-**p is the sensor's own barometer** when it has one (HTP sensors report station pressure in inHg), and sea level (1013.25 hPa) otherwise; at 300 m the sea-level assumption reads about 0.1 °F high. Like Stull's formula, the NWS and Open-Meteo, it is computed over water at all temperatures. It matches psychrometric tables (20 °C at 50% RH: 13.8 °C) where Stull's fit, quick as it is, can be off by up to 1 °C near freezing. Hourly and daily points are the mean of each reading's own wet bulb; an hour aggregated before 1.6.0 is worked out from its averages.
+**p is the air pressure where the sensor is.** SensorPush reports a barometer's pressure reduced to sea level, at the altitude set for the sensor in its app, and every sample carries that altitude in feet, barometer or not. So p is that sea-level pressure (or the standard 1013.25 hPa for a sensor without a barometer) brought back up the altitude with the standard atmosphere's lapse, as altimeters do: 30.2 inHg at 1,118 ft is about 29.0 inHg where the sensor is. Readings recorded before 1.6.1 have no altitude and are worked out at sea level, about 0.1 °F high at 300 m. Set the altitude in the SensorPush app for each sensor. Like Stull's formula, the NWS and Open-Meteo, it is computed over water at all temperatures. It matches psychrometric tables (20 °C at 50% RH: 13.8 °C) where Stull's fit, quick as it is, can be off by up to 1 °C near freezing. Hourly and daily points are the mean of each reading's own wet bulb; an hour aggregated before 1.6.0 is worked out from its averages.
 
 ### Analytics
 

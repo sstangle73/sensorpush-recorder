@@ -202,15 +202,15 @@ describe('wet bulb (1.6.0)', () => {
   const { wetBulbF, wbValue } = extractFunctions(['dewPointF', 'wetBulbF', 'wbValue']);
 
   it('the server and the page compute the same wet bulb', () => {
-    for (const [t, rh, p] of [[68, 50, null], [30, 70, 28.9], [0, 40, null], [95, 40, 29.5], [38, 100, null]]) {
+    for (const [t, rh, p] of [[68, 50, null], [30, 70, 982], [0, 40, null], [95, 40, 840], [38, 100, null]]) {
       expect(wetBulbF(t, rh, p)).toBeCloseTo(serverWetBulbF(t, rh, p), 9);
     }
     expect(wetBulbF(null, 50)).toBeNull();
   });
 
-  it('prefers the value the server sent, else computes it (live, outdoor)', () => {
+  it('prefers the value the server sent, else computes it at sea level (outdoor)', () => {
     expect(wbValue({ wetbulb: 27.1, temperature: 40, humidity: 50 })).toBe(27.1);
-    expect(wbValue({ temperature: 30, humidity: 70, baroPressure: 28.9 })).toBeCloseTo(serverWetBulbF(30, 70, 28.9), 9);
+    expect(wbValue({ temperature: 30, humidity: 70, baroPressure: 30.2 })).toBeCloseTo(serverWetBulbF(30, 70), 9);
     expect(wbValue({ temperature: 30, humidity: null })).toBeNull();
   });
 });

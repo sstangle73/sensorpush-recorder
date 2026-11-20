@@ -181,6 +181,9 @@ export function openDb(path) {
     if (!cols.includes('gateway_id')) db.exec(`ALTER TABLE readings ADD COLUMN gateway_id TEXT`);
     if (!cols.includes('dewpoint'))   db.exec(`ALTER TABLE readings ADD COLUMN dewpoint   REAL`);
     if (!cols.includes('vpd'))        db.exec(`ALTER TABLE readings ADD COLUMN vpd        REAL`);
+    // The altitude (ft) set for the sensor in the SensorPush app (1.6.1): its
+    // pressure is reduced to sea level at this altitude. NULL before 1.6.1.
+    if (!cols.includes('altitude'))   db.exec(`ALTER TABLE readings ADD COLUMN altitude   REAL`);
   }
   {
     const cols = db.prepare(`PRAGMA table_info(hourly_agg)`).all().map(r => r.name);
@@ -404,8 +407,8 @@ export function getLatestTs(db, sensorId) {
 // Returns array of { ts } for each newly inserted row.
 export function insertReadings(db, sensorId, samples) {
   const stmt = db.prepare(`
-    INSERT OR IGNORE INTO readings (sensor_id, ts, temperature, humidity, baro_pressure, battery_voltage, gateway_id, dewpoint, vpd)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO readings (sensor_id, ts, temperature, humidity, baro_pressure, battery_voltage, gateway_id, dewpoint, vpd, altitude)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const inserted = [];
   db.exec('BEGIN');
@@ -421,6 +424,7 @@ export function insertReadings(db, sensorId, samples) {
         s.gateways            ?? null,
         s.dewpoint            ?? null,
         s.vpd                 ?? null,
+        s.altitude            ?? null,
       );
       if (result.changes > 0) inserted.push({ ts });
     }
@@ -440,7 +444,7 @@ export function recomputeHourlyAgg(db, sensorId, hourTs) {
   // The readings' temperature and RH also give the hour's mean absolute
   // humidity, which SQL can't compute (no exp() in every SQLite build).
   const th = db.prepare(`
-    SELECT temperature AS t, humidity AS h, baro_pressure AS p FROM readings
+    SELECT temperature AS t, humidity AS h, baro_pressure AS p, altitude AS a FROM readings
     WHERE sensor_id = ? AND ts >= ? AND ts < ? AND excluded = 0
   `).all(sensorId, hourTs, hourTs + 3600);
   const n = th.length;
@@ -457,11 +461,11 @@ export function recomputeHourlyAgg(db, sensorId, hourTs) {
   const excluded = existing?.excluded ?? 0;
 
   let hrSum = 0, ahSum = 0, ahN = 0, wbSum = 0, wbN = 0;
-  for (const { t, h, p } of th) {
+  for (const { t, h, p, a } of th) {
     const dew = dewPointF(t, h);
     if (dew == null) continue;
     hrSum += grainsPerLb(dew); ahSum += absHumidityGm3(dew, t); ahN++;
-    const wb = wetBulbF(t, h, p);
+    const wb = wetBulbF(t, h, stationPressureHpa(p, a));
     if (wb != null) { wbSum += wb; wbN++; }
   }
 
@@ -514,16 +518,19 @@ export function getSensors(db) {
   const rows = db.prepare(`
     SELECT s.id, s.name, s.type, s.active, s.battery_voltage, s.alerts,
            s.rssi, s.address, s.device_id,
-           r.temperature, r.humidity, r.baro_pressure, r.dewpoint, r.vpd,
+           r.temperature, r.humidity, r.baro_pressure, r.dewpoint, r.vpd, r.altitude,
            r.ts AS last_ts
     FROM sensors s
     LEFT JOIN readings r ON r.sensor_id = s.id
       AND r.ts = (SELECT MAX(ts) FROM readings WHERE sensor_id = s.id AND excluded = 0)
       AND r.excluded = 0
   `).all();
-  // The latest reading's wet bulb (1.6.0), from its own pressure when the
-  // sensor has a barometer.
-  for (const r of rows) r.wetbulb = round(wetBulbF(r.temperature, r.humidity, r.baro_pressure), 2);
+  // The latest reading's wet bulb (1.6.0), at the air pressure where the
+  // sensor is (see stationPressureHpa).
+  for (const r of rows) {
+    r.wetbulb = round(wetBulbF(r.temperature, r.humidity, stationPressureHpa(r.baro_pressure, r.altitude)), 2);
+    delete r.altitude;
+  }
   return rows;
 }
 
@@ -666,7 +673,7 @@ export function getHistory(db, sensorId, range, endTs = null, tz = null) {
 
   if (unit === 'h') {
     return withAbsHumidity(db.prepare(`
-      SELECT ts, temperature, humidity, baro_pressure AS baroPressure, dewpoint, vpd,
+      SELECT ts, temperature, humidity, baro_pressure AS baroPressure, dewpoint, vpd, altitude,
              NULL AS tempMin, NULL AS tempMax, NULL AS humMin, NULL AS humMax
       FROM readings WHERE sensor_id = ? AND ts >= ? AND ts <= ? AND excluded = 0
       ORDER BY ts
@@ -797,7 +804,7 @@ export function getHistoryAll(db, sensorId, range, tz = null) {
 
   if (unit === 'h') {
     return withAbsHumidity(db.prepare(`
-      SELECT ts, temperature, humidity, baro_pressure AS baroPressure, dewpoint, vpd,
+      SELECT ts, temperature, humidity, baro_pressure AS baroPressure, dewpoint, vpd, altitude,
              NULL AS tempMin, NULL AS tempMax, NULL AS humMin, NULL AS humMax, excluded
       FROM readings WHERE sensor_id = ? AND ts >= ?
       ORDER BY ts
@@ -1172,18 +1179,15 @@ export function absHumidityGm3(dewF, tF) {
 // psychrometer equation (WMO-No. 8, ventilated psychrometer):
 //   e = es(Tw) − A · p · (T − Tw),   A = 6.53e-4 · (1 + 0.000944 · Tw) per °C
 // with e the air's vapour pressure (RH × es(T)), es the saturation pressure
-// over water (the same Magnus constants as dewPointF) and p the air pressure
-// in hPa. Over water at every temperature, as Stull's formula, NWS and
-// Open-Meteo's wet_bulb_temperature_2m are (an ice-covered bulb below freezing
-// would read slightly differently). `pressureInHg` is the sensor's own
-// barometer (SensorPush reports inHg; station pressure, not sea level); when
-// it's missing, sea level (1013.25 hPa) is assumed, which at 300 m reads
-// about 0.1-0.3 °F high. Matches the UI's wetBulbF() (tests/ui-psychro.test.js).
+// over water (the same Magnus constants as dewPointF) and p the pressure the
+// air is at, in hPa. Over water at every temperature, as Stull's formula, NWS
+// and Open-Meteo's wet_bulb_temperature_2m are (an ice-covered bulb below
+// freezing would read slightly differently). Matches the UI's wetBulbF()
+// (tests/ui-psychro.test.js).
 const HPA_PER_INHG = 33.8639;
-export function wetBulbF(tF, rh, pressureInHg = null) {
+export function wetBulbF(tF, rh, pHpa = 1013.25) {
   if (tF == null || rh == null || !Number.isFinite(tF) || !Number.isFinite(rh) || !(rh > 0)) return null;
-  const p  = pressureInHg != null && pressureInHg > 15 && pressureInHg < 35
-    ? pressureInHg * HPA_PER_INHG : 1013.25;
+  const p  = pHpa != null && pHpa > 300 && pHpa < 1100 ? pHpa : 1013.25;
   const tc = (tF - 32) * 5 / 9;
   const es = c => 6.1094 * Math.exp(17.625 * c / (243.04 + c));
   const e  = Math.min(rh, 100) / 100 * es(tc);
@@ -1198,10 +1202,26 @@ export function wetBulbF(tF, rh, pressureInHg = null) {
   return ((lo + hi) / 2) * 9 / 5 + 32;
 }
 
+// The air pressure where the sensor is, in hPa. SensorPush reports a
+// barometer's pressure reduced to sea level, at the altitude set for the
+// sensor in its app, which every sample carries in feet, barometer or not.
+// Checked against the API on 2026-11-20: an HTP.xw at about 1,100 ft read
+// 30.2 inHg while the nearest airport's sea-level pressure was 30.27, and its
+// altitude was 1118 on every sample for two days. So the pressure there is the sea-level pressure brought back
+// up that altitude (the standard atmosphere's lapse, as altimeters use); a
+// sensor without a barometer gets the standard sea-level pressure brought up
+// the same way. Without an altitude (readings before 1.6.1) it stays at sea
+// level, which at 300 m reads the wet bulb about 0.1 °F high.
+export function stationPressureHpa(baroInHg, altitudeFt) {
+  const sea = baroInHg != null && baroInHg > 25 && baroInHg < 33 ? baroInHg * HPA_PER_INHG : 1013.25;
+  if (altitudeFt == null || !Number.isFinite(altitudeFt)) return sea;
+  return sea * Math.pow(1 - 6.8756e-6 * altitudeFt, 5.2559);
+}
+
 const round = (v, places) => v == null ? null : Math.round(v * 10 ** places) / 10 ** places;
 
 // Adds humidityRatio (gr/lb), absHumidity (g/m³) and wetbulb (°F) to history
-// rows. Raw readings get theirs from their own temperature, RH and pressure;
+// rows. Raw readings get theirs from their own temperature, RH, pressure and altitude;
 // aggregate rows carry the hour's mean (hr_avg / ah_avg / wb_avg), and an
 // hour aggregated before those columns existed falls back to its averages.
 export function withAbsHumidity(rows, raw) {
@@ -1210,7 +1230,8 @@ export function withAbsHumidity(rows, raw) {
                     : r.dewpoint ?? dewPointF(r.temperature, r.humidity);
     r.humidityRatio = round(r.humidityRatio ?? grainsPerLb(dew), 2);
     r.absHumidity   = round(r.absHumidity   ?? absHumidityGm3(dew, r.temperature), 3);
-    r.wetbulb       = round(r.wetbulb       ?? wetBulbF(r.temperature, r.humidity, r.baroPressure), 2);
+    r.wetbulb       = round(r.wetbulb       ?? wetBulbF(r.temperature, r.humidity, stationPressureHpa(r.baroPressure, r.altitude)), 2);
+    delete r.altitude;
   }
   return rows;
 }

@@ -1502,13 +1502,12 @@ function ahValue(s, unit) {
 // Wet bulb, °F: the temperature a wet, ventilated thermometer settles at
 // (heat stress, evaporative cooling, snowmaking). Psychrometer equation
 // e = es(Tw) − A·p·(T − Tw), A = 6.53e-4·(1 + 0.000944·Tw) /°C, over water,
-// solved by bisection between the dew point and the air temperature. p is the
-// sensor's own barometer in inHg when it has one, else sea level. Matches
-// db.js wetBulbF() (tests/ui-psychro.test.js).
-function wetBulbF(tF, rh, pressureInHg) {
+// solved by bisection between the dew point and the air temperature, at
+// pressure pHpa (sea level when omitted). Matches db.js wetBulbF()
+// (tests/ui-psychro.test.js).
+function wetBulbF(tF, rh, pHpa) {
   if (tF == null || rh == null || !isFinite(tF) || !isFinite(rh) || !(rh > 0)) return null;
-  const p  = pressureInHg != null && pressureInHg > 15 && pressureInHg < 35
-    ? pressureInHg * 33.8639 : 1013.25;
+  const p  = pHpa != null && pHpa > 300 && pHpa < 1100 ? pHpa : 1013.25;
   const tc = (tF - 32) * 5 / 9;
   const es = c => 6.1094 * Math.exp(17.625 * c / (243.04 + c));
   const e  = Math.min(rh, 100) / 100 * es(tc);
@@ -1520,11 +1519,12 @@ function wetBulbF(tF, rh, pressureInHg) {
   }
   return ((lo + hi) / 2) * 9 / 5 + 32;
 }
-// A history sample carries the server's wetbulb; a live or outdoor sample is
-// computed here.
+// Every sensor sample carries the server's wetbulb, worked out at the
+// sensor's altitude; anything else (the Open-Meteo series) is computed here at
+// sea level.
 function wbValue(s) {
   if (!s) return null;
-  return s.wetbulb ?? wetBulbF(s.temperature, s.humidity, s.baroPressure);
+  return s.wetbulb ?? wetBulbF(s.temperature, s.humidity);
 }
 // RH the air would have against a surface at surfaceF: what mold on a cold
 // wall or crawl space responds to (≥80% sustained), and ≥100% is condensation.
@@ -2346,9 +2346,9 @@ function renderRtCard(id) {
   const hi   = (s.temperature != null && s.humidity != null)
     ? heatIndex(s.temperature, s.humidity) : null;
   // Wet bulb on outside sensors (1.6.0): the server's value for the latest
-  // reading, else worked out here.
+  // reading, else worked out here at sea level.
   const wb   = classifySensor(s.name).group === 'outside'
-    ? (s.wetbulb ?? wetBulbF(s.temperature, s.humidity, s.baroPressure)) : null;
+    ? (s.wetbulb ?? wetBulbF(s.temperature, s.humidity)) : null;
   // Dewpoint depression — how close the air is to saturation. Drives the
   // "feels" descriptor; small spread = muggy / close to condensing.
   const spread = (s.temperature != null && dew != null) ? s.temperature - dew : null;
