@@ -13,7 +13,7 @@ import {
   listSensorPairs, getSensorPair, createSensorPair, deleteSensorPair, getPairAlignedHourly,
   createEvent, listEvents, getEventById, updateEvent, deleteEvent,
   insertOutdoorReadings, getLatestOutdoorTs, getOutdoorHistory, getLatestOutdoorReading,
-  dewPointF, grainsPerLb, absHumidityGm3, wetBulbF, localDayStartFn, dailyFromHourly,
+  dewPointF, grainsPerLb, absHumidityGm3, wetBulbF, stationPressureHpa, localDayStartFn, dailyFromHourly,
 } from '../db.js';
 
 function makeDb() {
@@ -868,6 +868,7 @@ describe('per-sample gateway + dewpoint/vpd capture', () => {
     const NOW = Math.floor(Date.now() / 1000);
     const hour = NOW - (NOW % 3600) - 3600;
     const C = f => (f - 32) * 5 / 9;
+    const P = stationPressureHpa(30.2, 1118);
 
     // Reference: psychrometric tables at 101.325 kPa give 13.8 °C wet bulb
     // for 20 °C at 50% RH (Stull's 2011 fit says 13.7).
@@ -889,10 +890,20 @@ describe('per-sample gateway + dewpoint/vpd capture', () => {
     });
 
     it('lower air pressure gives a lower wet bulb; nonsense pressure is ignored', () => {
-      expect(wetBulbF(38, 72, 28.9)).toBeLessThan(wetBulbF(38, 72));
-      expect(wetBulbF(38, 72, 29.921)).toBeCloseTo(wetBulbF(38, 72), 2);
-      expect(wetBulbF(38, 72, 1000)).toBe(wetBulbF(38, 72));
+      expect(wetBulbF(38, 72, 980)).toBeLessThan(wetBulbF(38, 72));
+      expect(wetBulbF(38, 72, 1013.25)).toBe(wetBulbF(38, 72));
+      expect(wetBulbF(38, 72, 29.9)).toBe(wetBulbF(38, 72));    // inHg by mistake: ignored
       expect(wetBulbF(38, 72, 0)).toBe(wetBulbF(38, 72));
+    });
+
+    // SensorPush reports pressure reduced to sea level at the altitude set in
+    // its app; the air at 1118 ft with 30.2 inHg at sea level is near 29.0 inHg.
+    it("brings the sea-level pressure up to the sensor's altitude", () => {
+      expect(stationPressureHpa(30.2, 1118) / 33.8639).toBeCloseTo(28.99, 1);
+      expect(stationPressureHpa(null, 1118)).toBeCloseTo(1013.25 * Math.pow(1 - 6.8756e-6 * 1118, 5.2559), 9);
+      expect(stationPressureHpa(30.2, null)).toBeCloseTo(30.2 * 33.8639, 9);   // no altitude: sea level
+      expect(stationPressureHpa(null, null)).toBe(1013.25);
+      expect(stationPressureHpa(2.5, null)).toBe(1013.25);                    // not inHg: ignored
     });
 
     it('returns null without temperature or RH', () => {
@@ -905,8 +916,8 @@ describe('per-sample gateway + dewpoint/vpd capture', () => {
       const db = makeDb();
       upsertSensors(db, [{ id: 'w1', name: 'Outside', type: 'HTP.xw', active: true, batteryVoltage: 2.9 }]);
       insertReadings(db, 'w1', [
-        { observed: new Date((hour + 60) * 1000).toISOString(),  temperature: 30, humidity: 70, barometric_pressure: 28.9 },
-        { observed: new Date((hour + 120) * 1000).toISOString(), temperature: 24, humidity: 90, barometric_pressure: 28.9 },
+        { observed: new Date((hour + 60) * 1000).toISOString(),  temperature: 30, humidity: 70, barometric_pressure: 30.2, altitude: 1118 },
+        { observed: new Date((hour + 120) * 1000).toISOString(), temperature: 24, humidity: 90, barometric_pressure: 30.2, altitude: 1118 },
       ]);
       recomputeHourlyAgg(db, 'w1', hour);
       return db;
@@ -914,28 +925,43 @@ describe('per-sample gateway + dewpoint/vpd capture', () => {
 
     it('the hourly row stores the mean of each reading\'s own wet bulb, at its own pressure', () => {
       const row = seed().prepare('SELECT wb_avg FROM hourly_agg WHERE sensor_id=?').get('w1');
-      expect(row.wb_avg).toBeCloseTo((wetBulbF(30, 70, 28.9) + wetBulbF(24, 90, 28.9)) / 2, 9);
+      expect(row.wb_avg).toBeCloseTo((wetBulbF(30, 70, P) + wetBulbF(24, 90, P)) / 2, 9);
     });
 
     it('raw, hourly and daily history carry wetbulb', () => {
       const db = seed();
       const raw = getHistory(db, 'w1', '24h');
-      expect(raw[0].wetbulb).toBeCloseTo(wetBulbF(30, 70, 28.9), 2);
+      expect(raw[0].wetbulb).toBeCloseTo(wetBulbF(30, 70, P), 2);
       const row = db.prepare('SELECT wb_avg FROM hourly_agg WHERE sensor_id=?').get('w1');
       for (const range of ['7d', '1yr']) expect(getHistory(db, 'w1', range)[0].wetbulb).toBeCloseTo(row.wb_avg, 2);
       expect(getHistoryAll(db, 'w1', '7d')[0].wetbulb).toBeCloseTo(row.wb_avg, 2);
     });
 
-    it('an hour aggregated before 1.6.0 falls back to its averages', () => {
+    it('an hour aggregated before 1.6.0 falls back to its averages, at sea level', () => {
       const db = seed();
       db.prepare('UPDATE hourly_agg SET wb_avg = NULL').run();
       const [h] = getHistory(db, 'w1', '7d');
-      expect(h.wetbulb).toBeCloseTo(wetBulbF(h.temperature, h.humidity, h.baroPressure), 2);
+      expect(h.wetbulb).toBeCloseTo(wetBulbF(h.temperature, h.humidity, stationPressureHpa(h.baroPressure, null)), 2);
+    });
+
+    it("stores each reading's altitude, and history doesn't expose it", () => {
+      const db = seed();
+      expect(db.prepare('SELECT altitude FROM readings WHERE sensor_id=?').get('w1').altitude).toBe(1118);
+      expect(getHistory(db, 'w1', '24h')[0]).not.toHaveProperty('altitude');
+      expect(getSensors(db).find(x => x.id === 'w1')).not.toHaveProperty('altitude');
+    });
+
+    it('a sensor without a barometer gets the standard pressure at its altitude', () => {
+      const db = makeDb();
+      upsertSensors(db, [{ id: 'w2', name: 'Porch', type: 'HT.w', active: true, batteryVoltage: 2.9 }]);
+      insertReadings(db, 'w2', [{ observed: new Date((hour + 60) * 1000).toISOString(), temperature: 30, humidity: 70, altitude: 5280 }]);
+      expect(getHistory(db, 'w2', '24h')[0].wetbulb).toBeCloseTo(wetBulbF(30, 70, stationPressureHpa(null, 5280)), 2);
+      expect(getHistory(db, 'w2', '24h')[0].wetbulb).toBeLessThan(wetBulbF(30, 70));
     });
 
     it('getSensors carries the latest reading\'s wet bulb', () => {
       const s = getSensors(seed()).find(x => x.id === 'w1');
-      expect(s.wetbulb).toBeCloseTo(wetBulbF(24, 90, 28.9), 2);
+      expect(s.wetbulb).toBeCloseTo(wetBulbF(24, 90, P), 2);
     });
   });
 
