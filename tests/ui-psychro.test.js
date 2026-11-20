@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { dewPointF as serverDewPointF, surfaceRh as serverSurfaceRh, grainsPerLb as serverGrainsPerLb, absHumidityGm3 as serverAbsHumidityGm3 } from '../db.js';
+import { dewPointF as serverDewPointF, surfaceRh as serverSurfaceRh, grainsPerLb as serverGrainsPerLb, absHumidityGm3 as serverAbsHumidityGm3, wetBulbF as serverWetBulbF } from '../db.js';
 
 const UI = readFileSync(new URL('../ui.html', import.meta.url), 'utf8');
 
@@ -195,5 +195,22 @@ describe('absolute humidity (1.4.0)', () => {
     expect(tooltipSortValue({ humidityRatio: 50, absHumidity: 8 }, 'ah', ser)).toBe(50);
     expect(tooltipSortValue({ humidityRatio: 50, absHumidity: 8 }, 'ah', ser, 'gm3')).toBe(8);
     expect(tooltipSortValue({ humidityRatio: 50 }, 'ah', new Set(['temp']))).toBeNull();
+  });
+});
+
+describe('wet bulb (1.6.0)', () => {
+  const { wetBulbF, wbValue } = extractFunctions(['dewPointF', 'wetBulbF', 'wbValue']);
+
+  it('the server and the page compute the same wet bulb', () => {
+    for (const [t, rh, p] of [[68, 50, null], [30, 70, 28.9], [0, 40, null], [95, 40, 29.5], [38, 100, null]]) {
+      expect(wetBulbF(t, rh, p)).toBeCloseTo(serverWetBulbF(t, rh, p), 9);
+    }
+    expect(wetBulbF(null, 50)).toBeNull();
+  });
+
+  it('prefers the value the server sent, else computes it (live, outdoor)', () => {
+    expect(wbValue({ wetbulb: 27.1, temperature: 40, humidity: 50 })).toBe(27.1);
+    expect(wbValue({ temperature: 30, humidity: 70, baroPressure: 28.9 })).toBeCloseTo(serverWetBulbF(30, 70, 28.9), 9);
+    expect(wbValue({ temperature: 30, humidity: null })).toBeNull();
   });
 });

@@ -191,6 +191,9 @@ export function openDb(path) {
     // from the hour's average dew point and temperature on read.
     if (!cols.includes('hr_avg'))       db.exec(`ALTER TABLE hourly_agg ADD COLUMN hr_avg       REAL`);
     if (!cols.includes('ah_avg'))       db.exec(`ALTER TABLE hourly_agg ADD COLUMN ah_avg       REAL`);
+    // Wet bulb (1.6.0), the same way: the hour's mean of each reading's own
+    // wet bulb; NULL for older hours, filled on read by withAbsHumidity().
+    if (!cols.includes('wb_avg'))       db.exec(`ALTER TABLE hourly_agg ADD COLUMN wb_avg       REAL`);
   }
   // Migrate: pending_since on notification_state (added with anomaly dwell-time gating).
   {
@@ -437,7 +440,7 @@ export function recomputeHourlyAgg(db, sensorId, hourTs) {
   // The readings' temperature and RH also give the hour's mean absolute
   // humidity, which SQL can't compute (no exp() in every SQLite build).
   const th = db.prepare(`
-    SELECT temperature AS t, humidity AS h FROM readings
+    SELECT temperature AS t, humidity AS h, baro_pressure AS p FROM readings
     WHERE sensor_id = ? AND ts >= ? AND ts < ? AND excluded = 0
   `).all(sensorId, hourTs, hourTs + 3600);
   const n = th.length;
@@ -453,28 +456,30 @@ export function recomputeHourlyAgg(db, sensorId, hourTs) {
   const existing = db.prepare(`SELECT excluded FROM hourly_agg WHERE sensor_id = ? AND hour_ts = ?`).get(sensorId, hourTs);
   const excluded = existing?.excluded ?? 0;
 
-  let hrSum = 0, ahSum = 0, ahN = 0;
-  for (const { t, h } of th) {
+  let hrSum = 0, ahSum = 0, ahN = 0, wbSum = 0, wbN = 0;
+  for (const { t, h, p } of th) {
     const dew = dewPointF(t, h);
     if (dew == null) continue;
     hrSum += grainsPerLb(dew); ahSum += absHumidityGm3(dew, t); ahN++;
+    const wb = wetBulbF(t, h, p);
+    if (wb != null) { wbSum += wb; wbN++; }
   }
 
   db.prepare(`
     INSERT OR REPLACE INTO hourly_agg
-      (sensor_id, hour_ts, temp_avg, temp_min, temp_max, hum_avg, hum_min, hum_max, baro_avg, dewpoint_avg, vpd_avg, hr_avg, ah_avg, sample_count, excluded)
+      (sensor_id, hour_ts, temp_avg, temp_min, temp_max, hum_avg, hum_min, hum_max, baro_avg, dewpoint_avg, vpd_avg, hr_avg, ah_avg, wb_avg, sample_count, excluded)
     SELECT ?, ?,
       AVG(temperature), MIN(temperature), MAX(temperature),
       AVG(humidity),    MIN(humidity),    MAX(humidity),
       AVG(baro_pressure),
       AVG(dewpoint),
       AVG(vpd),
-      ?, ?,
+      ?, ?, ?,
       COUNT(*),
       ?
     FROM readings
     WHERE sensor_id = ? AND ts >= ? AND ts < ? AND excluded = 0
-  `).run(sensorId, hourTs, ahN ? hrSum / ahN : null, ahN ? ahSum / ahN : null, excluded,
+  `).run(sensorId, hourTs, ahN ? hrSum / ahN : null, ahN ? ahSum / ahN : null, wbN ? wbSum / wbN : null, excluded,
          sensorId, hourTs, hourTs + 3600);
 }
 
@@ -506,7 +511,7 @@ export async function pruneReadingsOlderThan(db, cutoffTs, { batchSize = 5000, y
 }
 
 export function getSensors(db) {
-  return db.prepare(`
+  const rows = db.prepare(`
     SELECT s.id, s.name, s.type, s.active, s.battery_voltage, s.alerts,
            s.rssi, s.address, s.device_id,
            r.temperature, r.humidity, r.baro_pressure, r.dewpoint, r.vpd,
@@ -516,6 +521,10 @@ export function getSensors(db) {
       AND r.ts = (SELECT MAX(ts) FROM readings WHERE sensor_id = s.id AND excluded = 0)
       AND r.excluded = 0
   `).all();
+  // The latest reading's wet bulb (1.6.0), from its own pressure when the
+  // sensor has a barometer.
+  for (const r of rows) r.wetbulb = round(wetBulbF(r.temperature, r.humidity, r.baro_pressure), 2);
+  return rows;
 }
 
 // Per-reading battery voltage history over the last `lookbackDays` days,
@@ -666,7 +675,7 @@ export function getHistory(db, sensorId, range, endTs = null, tz = null) {
   if (unit === 'd') {
     return withAbsHumidity(db.prepare(`
       SELECT hour_ts AS ts, temp_avg AS temperature, hum_avg AS humidity, baro_avg AS baroPressure,
-             dewpoint_avg AS dewpoint, vpd_avg AS vpd, hr_avg AS humidityRatio, ah_avg AS absHumidity,
+             dewpoint_avg AS dewpoint, vpd_avg AS vpd, hr_avg AS humidityRatio, ah_avg AS absHumidity, wb_avg AS wetbulb,
              temp_min AS tempMin, temp_max AS tempMax, hum_min AS humMin, hum_max AS humMax
       FROM hourly_agg WHERE sensor_id = ? AND hour_ts >= ? AND hour_ts <= ? AND excluded = 0
       ORDER BY hour_ts
@@ -683,7 +692,7 @@ export function getHistory(db, sensorId, range, endTs = null, tz = null) {
 
 // Columns dailyFromHourly reads from hourly_agg.
 const HOURLY_FOR_DAILY = `hour_ts, temp_avg, temp_min, temp_max, hum_avg, hum_min, hum_max,
-  baro_avg, dewpoint_avg, vpd_avg, hr_avg, ah_avg`;
+  baro_avg, dewpoint_avg, vpd_avg, hr_avg, ah_avg, wb_avg`;
 
 const _mod = (a, n) => ((a % n) + n) % n;
 
@@ -732,7 +741,7 @@ export function localDayStartFn(tz) {
 // AVG/MIN/MAX do.
 export function dailyFromHourly(rows, tz) {
   const dayStart = localDayStartFn(tz);
-  const MEANS = ['temp_avg', 'hum_avg', 'baro_avg', 'dewpoint_avg', 'vpd_avg', 'hr_avg', 'ah_avg'];
+  const MEANS = ['temp_avg', 'hum_avg', 'baro_avg', 'dewpoint_avg', 'vpd_avg', 'hr_avg', 'ah_avg', 'wb_avg'];
   const days = new Map();
   for (const r of rows) {
     const ts = dayStart(r.hour_ts);
@@ -756,7 +765,7 @@ export function dailyFromHourly(rows, tz) {
       humidity: mean('hum_avg'), humMin: a.hMin, humMax: a.hMax,
       baroPressure: mean('baro_avg'),
       dewpoint: mean('dewpoint_avg'), vpd: mean('vpd_avg'),
-      humidityRatio: mean('hr_avg'), absHumidity: mean('ah_avg'),
+      humidityRatio: mean('hr_avg'), absHumidity: mean('ah_avg'), wetbulb: mean('wb_avg'),
     };
   });
 }
@@ -797,7 +806,7 @@ export function getHistoryAll(db, sensorId, range, tz = null) {
   if (unit === 'd') {
     return withAbsHumidity(db.prepare(`
       SELECT hour_ts AS ts, temp_avg AS temperature, hum_avg AS humidity, baro_avg AS baroPressure,
-             dewpoint_avg AS dewpoint, vpd_avg AS vpd, hr_avg AS humidityRatio, ah_avg AS absHumidity,
+             dewpoint_avg AS dewpoint, vpd_avg AS vpd, hr_avg AS humidityRatio, ah_avg AS absHumidity, wb_avg AS wetbulb,
              temp_min AS tempMin, temp_max AS tempMax, hum_min AS humMin, hum_max AS humMax, excluded
       FROM hourly_agg WHERE sensor_id = ? AND hour_ts >= ?
       ORDER BY hour_ts
@@ -1156,18 +1165,52 @@ export function absHumidityGm3(dewF, tF) {
   return 216.68 * satVaporHpa(dewF) / ((tF - 32) * 5 / 9 + 273.15);
 }
 
+// ── Wet bulb ───────────────────────────────────────────────────────────────
+// The temperature a wet, ventilated thermometer settles at, where the cooling
+// from evaporation balances the heat the air brings in. It is the measure for
+// heat stress, evaporative cooling and snowmaking. Solved from the
+// psychrometer equation (WMO-No. 8, ventilated psychrometer):
+//   e = es(Tw) − A · p · (T − Tw),   A = 6.53e-4 · (1 + 0.000944 · Tw) per °C
+// with e the air's vapour pressure (RH × es(T)), es the saturation pressure
+// over water (the same Magnus constants as dewPointF) and p the air pressure
+// in hPa. Over water at every temperature, as Stull's formula, NWS and
+// Open-Meteo's wet_bulb_temperature_2m are (an ice-covered bulb below freezing
+// would read slightly differently). `pressureInHg` is the sensor's own
+// barometer (SensorPush reports inHg; station pressure, not sea level); when
+// it's missing, sea level (1013.25 hPa) is assumed, which at 300 m reads
+// about 0.1-0.3 °F high. Matches the UI's wetBulbF() (tests/ui-psychro.test.js).
+const HPA_PER_INHG = 33.8639;
+export function wetBulbF(tF, rh, pressureInHg = null) {
+  if (tF == null || rh == null || !Number.isFinite(tF) || !Number.isFinite(rh) || !(rh > 0)) return null;
+  const p  = pressureInHg != null && pressureInHg > 15 && pressureInHg < 35
+    ? pressureInHg * HPA_PER_INHG : 1013.25;
+  const tc = (tF - 32) * 5 / 9;
+  const es = c => 6.1094 * Math.exp(17.625 * c / (243.04 + c));
+  const e  = Math.min(rh, 100) / 100 * es(tc);
+  // f rises with Tw, is ≤ 0 at the dew point and ≥ 0 at the air temperature,
+  // so bisection between them always converges.
+  const f  = w => es(w) - 6.53e-4 * (1 + 0.000944 * w) * p * (tc - w) - e;
+  let lo = (dewPointF(tF, rh) - 32) * 5 / 9 - 0.5, hi = tc;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (f(mid) > 0) hi = mid; else lo = mid;
+  }
+  return ((lo + hi) / 2) * 9 / 5 + 32;
+}
+
 const round = (v, places) => v == null ? null : Math.round(v * 10 ** places) / 10 ** places;
 
-// Adds humidityRatio (gr/lb) and absHumidity (g/m³) to history rows. Raw
-// readings get theirs from their own temperature and RH; aggregate rows
-// carry the hour's mean (hr_avg / ah_avg), and an hour aggregated before
-// those columns existed falls back to its average dew point and temperature.
+// Adds humidityRatio (gr/lb), absHumidity (g/m³) and wetbulb (°F) to history
+// rows. Raw readings get theirs from their own temperature, RH and pressure;
+// aggregate rows carry the hour's mean (hr_avg / ah_avg / wb_avg), and an
+// hour aggregated before those columns existed falls back to its averages.
 export function withAbsHumidity(rows, raw) {
   for (const r of rows) {
     const dew = raw ? dewPointF(r.temperature, r.humidity)
                     : r.dewpoint ?? dewPointF(r.temperature, r.humidity);
     r.humidityRatio = round(r.humidityRatio ?? grainsPerLb(dew), 2);
     r.absHumidity   = round(r.absHumidity   ?? absHumidityGm3(dew, r.temperature), 3);
+    r.wetbulb       = round(r.wetbulb       ?? wetBulbF(r.temperature, r.humidity, r.baroPressure), 2);
   }
   return rows;
 }

@@ -13,7 +13,7 @@ import {
   listSensorPairs, getSensorPair, createSensorPair, deleteSensorPair, getPairAlignedHourly,
   createEvent, listEvents, getEventById, updateEvent, deleteEvent,
   insertOutdoorReadings, getLatestOutdoorTs, getOutdoorHistory, getLatestOutdoorReading,
-  dewPointF, grainsPerLb, absHumidityGm3, localDayStartFn, dailyFromHourly,
+  dewPointF, grainsPerLb, absHumidityGm3, wetBulbF, localDayStartFn, dailyFromHourly,
 } from '../db.js';
 
 function makeDb() {
@@ -862,6 +862,81 @@ describe('per-sample gateway + dewpoint/vpd capture', () => {
     const row = db.prepare('SELECT dewpoint_avg, vpd_avg FROM hourly_agg WHERE sensor_id=? AND hour_ts=?').get('s2', hour);
     expect(row.dewpoint_avg).toBeCloseTo(51);
     expect(row.vpd_avg).toBeCloseTo(1.05);
+  });
+
+  describe('wet bulb (1.6.0)', () => {
+    const NOW = Math.floor(Date.now() / 1000);
+    const hour = NOW - (NOW % 3600) - 3600;
+    const C = f => (f - 32) * 5 / 9;
+
+    // Reference: psychrometric tables at 101.325 kPa give 13.8 °C wet bulb
+    // for 20 °C at 50% RH (Stull's 2011 fit says 13.7).
+    it('20 °C at 50% RH has a wet bulb of 13.8 °C at sea level', () => {
+      expect(C(wetBulbF(68, 50))).toBeCloseTo(13.8, 1);
+    });
+
+    it('saturated air: the wet bulb is the air temperature', () => {
+      expect(wetBulbF(25, 100)).toBeCloseTo(25, 3);
+      expect(wetBulbF(80, 100)).toBeCloseTo(80, 3);
+    });
+
+    it('lies between the dew point and the air temperature', () => {
+      for (const [t, rh] of [[30, 70], [0, 50], [95, 40], [38, 72]]) {
+        const wb = wetBulbF(t, rh);
+        expect(wb).toBeLessThan(t);
+        expect(wb).toBeGreaterThan(dewPointF(t, rh));
+      }
+    });
+
+    it('lower air pressure gives a lower wet bulb; nonsense pressure is ignored', () => {
+      expect(wetBulbF(38, 72, 28.9)).toBeLessThan(wetBulbF(38, 72));
+      expect(wetBulbF(38, 72, 29.921)).toBeCloseTo(wetBulbF(38, 72), 2);
+      expect(wetBulbF(38, 72, 1000)).toBe(wetBulbF(38, 72));
+      expect(wetBulbF(38, 72, 0)).toBe(wetBulbF(38, 72));
+    });
+
+    it('returns null without temperature or RH', () => {
+      expect(wetBulbF(null, 50)).toBeNull();
+      expect(wetBulbF(50, null)).toBeNull();
+      expect(wetBulbF(50, 0)).toBeNull();
+    });
+
+    function seed() {
+      const db = makeDb();
+      upsertSensors(db, [{ id: 'w1', name: 'Outside', type: 'HTP.xw', active: true, batteryVoltage: 2.9 }]);
+      insertReadings(db, 'w1', [
+        { observed: new Date((hour + 60) * 1000).toISOString(),  temperature: 30, humidity: 70, barometric_pressure: 28.9 },
+        { observed: new Date((hour + 120) * 1000).toISOString(), temperature: 24, humidity: 90, barometric_pressure: 28.9 },
+      ]);
+      recomputeHourlyAgg(db, 'w1', hour);
+      return db;
+    }
+
+    it('the hourly row stores the mean of each reading\'s own wet bulb, at its own pressure', () => {
+      const row = seed().prepare('SELECT wb_avg FROM hourly_agg WHERE sensor_id=?').get('w1');
+      expect(row.wb_avg).toBeCloseTo((wetBulbF(30, 70, 28.9) + wetBulbF(24, 90, 28.9)) / 2, 9);
+    });
+
+    it('raw, hourly and daily history carry wetbulb', () => {
+      const db = seed();
+      const raw = getHistory(db, 'w1', '24h');
+      expect(raw[0].wetbulb).toBeCloseTo(wetBulbF(30, 70, 28.9), 2);
+      const row = db.prepare('SELECT wb_avg FROM hourly_agg WHERE sensor_id=?').get('w1');
+      for (const range of ['7d', '1yr']) expect(getHistory(db, 'w1', range)[0].wetbulb).toBeCloseTo(row.wb_avg, 2);
+      expect(getHistoryAll(db, 'w1', '7d')[0].wetbulb).toBeCloseTo(row.wb_avg, 2);
+    });
+
+    it('an hour aggregated before 1.6.0 falls back to its averages', () => {
+      const db = seed();
+      db.prepare('UPDATE hourly_agg SET wb_avg = NULL').run();
+      const [h] = getHistory(db, 'w1', '7d');
+      expect(h.wetbulb).toBeCloseTo(wetBulbF(h.temperature, h.humidity, h.baroPressure), 2);
+    });
+
+    it('getSensors carries the latest reading\'s wet bulb', () => {
+      const s = getSensors(seed()).find(x => x.id === 'w1');
+      expect(s.wetbulb).toBeCloseTo(wetBulbF(24, 90, 28.9), 2);
+    });
   });
 
   describe('absolute humidity (1.4.0)', () => {

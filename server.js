@@ -403,6 +403,7 @@ export function _renderMetrics(db) {
     { name: 'sensorpush_humidity_percent',                help: 'Latest reading relative humidity (0-100).',                           key: 'humidity' },
     { name: 'sensorpush_dewpoint_fahrenheit',             help: 'Latest reading dewpoint in degrees Fahrenheit.',                      key: 'dewpoint' },
     { name: 'sensorpush_vapor_pressure_deficit_kpa',      help: 'Latest reading vapor pressure deficit in kilopascals.',               key: 'vpd' },
+    { name: 'sensorpush_wetbulb_fahrenheit',              help: 'Latest reading wet-bulb temperature in degrees Fahrenheit.',          key: 'wetbulb' },
     { name: 'sensorpush_battery_volts',                   help: 'Most-recent reported battery voltage from the sensor record.',        key: 'battery_voltage' },
     { name: 'sensorpush_rssi_dbm',                        help: 'Most-recent reported RSSI to the gateway in dBm.',                    key: 'rssi' },
     { name: 'sensorpush_last_reading_timestamp_seconds',  help: 'Unix epoch (seconds) of the most recent non-excluded reading.',       key: 'last_ts' },
@@ -651,6 +652,7 @@ export function createApp(db, config = null, onSwap = null) {
         temperature:    row.temperature,
         humidity:       row.humidity,
         baroPressure:   row.baro_pressure,
+        wetbulb:        row.wetbulb,
         batteryVoltage: row.battery_voltage,
         rssi:           row.rssi,
         address:        row.address,
@@ -704,7 +706,8 @@ export function createApp(db, config = null, onSwap = null) {
     // hourly/daily aggregates expose min/max bands. Absolute humidity (1.4.0)
     // goes last in both units, so a sheet that reads columns by position
     // still finds the older ones where they were.
-    const ah = ['humidity_ratio_gr_lb', 'abs_humidity_g_m3'];
+    // Wet bulb (1.6.0) goes after them, for the same reason.
+    const ah = ['humidity_ratio_gr_lb', 'abs_humidity_g_m3', 'wetbulb'];
     const cols = unit === 'h'
       ? ['ts', 'observed_iso', 'temperature', 'humidity', 'baro_pressure', 'dewpoint', 'vpd', ...ah]
       : ['ts', 'observed_iso', 'temperature', 'temp_min', 'temp_max', 'humidity', 'hum_min', 'hum_max', 'baro_pressure', 'dewpoint', 'vpd', ...ah];

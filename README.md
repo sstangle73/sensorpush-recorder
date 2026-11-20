@@ -9,6 +9,7 @@ Polls the SensorPush cloud every 5 minutes, stores all readings locally in SQLit
 - **Continuous polling** — every 5 min, with 24h lookback to absorb late-published cloud data.
 - **30-day initial backfill** — first run pulls a month of history per sensor.
 - **Full schema** — temperature, humidity, barometric pressure, dewpoint, VPD, battery, RSSI, plus the gateway each sample arrived through.
+- **Wet bulb** — the temperature a wet, ventilated thermometer settles at, from each reading's temperature, RH and (on HTP sensors) its own barometer: the number for heat stress, evaporative cooling and snowmaking; see [Wet bulb](#wet-bulb).
 - **Absolute humidity** — the water actually in the air, in grains per pound (gr/lb) or g/m³, worked out from each reading's own temperature and RH; see [Absolute humidity](#absolute-humidity).
 - **Gateway tracking** — polls `/devices/gateways` alongside sensors; appends a `gateway_status` row per poll so you can answer "was the gateway online during this gap window?" after the fact.
 - **Gap analysis** — detects missing windows (interior, leading, and trailing), sparse hours, and per-gap gateway-online status. A dead sensor reports as one big trailing gap, not as 100% coverage.
@@ -31,7 +32,7 @@ Sensor names in the screenshots below are anonymized (`Bedroom A/B/C`); the UI s
 
 ### Live
 
-Real-time cards grouped by zone (House with its rooms / Outside / Appliances / Mobile / Other; sensors are grouped by name, and Settings → Sensor Groups adds your own rules), with trend arrows, feels-like, dewpoint spread, and battery RSSI badges. Anomalous readings for the current hour-of-day get flagged automatically.
+Real-time cards grouped by zone (House with its rooms / Outside / Appliances / Mobile / Other; sensors are grouped by name, and Settings → Sensor Groups adds your own rules), with trend arrows, feels-like, dewpoint spread, wet bulb on Outside sensors, and battery RSSI badges. Anomalous readings for the current hour-of-day get flagged automatically.
 
 ![Live tab](docs/screenshots/live.png)
 
@@ -43,7 +44,7 @@ Aggregated view over the selected range: per-zone highlights (warmest/coolest/mo
 
 ### Explorer
 
-Multi-sensor chart with togglable series (temperature, humidity, absolute humidity, pressure, dewpoint, heat index, VPD) and zoom, an outdoor-weather overlay (when `weather.{lat,lon}` is configured), user-annotated event markers, plus an edit mode for excluding bad readings or whole hourly buckets from aggregates.
+Multi-sensor chart with togglable series (temperature, humidity, absolute humidity, pressure, dewpoint, heat index, wet bulb, VPD) and zoom, an outdoor-weather overlay (when `weather.{lat,lon}` is configured), user-annotated event markers, plus an edit mode for excluding bad readings or whole hourly buckets from aggregates.
 
 ![Explorer tab](docs/screenshots/explorer.png)
 
@@ -59,6 +60,17 @@ Each reading's value comes from its own temperature *T* and relative humidity *R
 - **Absolute humidity**, grams of water per cubic metre of air: ρ<sub>v</sub> = e / (R<sub>v</sub> · T<sub>K</sub>) = 216.68 · e / T<sub>K</sub>, which doesn't depend on pressure.
 
 Raw ranges (`h`) plot each reading's value. Hourly ranges (`d`) plot the hour's mean of those values, and daily ranges (`yr`) the mean of the hours; an hour aggregated before 1.4.0 falls back to its average dew point and temperature, which differs by well under 1%. These agree with ASHRAE's tables to within 1% (70 °F at 50% RH: 54.4 gr/lb, 9.2 g/m³).
+
+#### Wet bulb
+
+The wet bulb is the temperature a wet, ventilated thermometer settles at, where the cooling from evaporation balances the heat the air brings. It always sits between the dew point and the air temperature, and equals both in saturated air. It is what heat-stress guidance, evaporative coolers and snowmaking go by: snow guns can run above freezing in dry air because it is the wet bulb, not the thermometer, that has to be below about 28 °F. Turn on **Wet bulb** for a sensor (or from the *Show* row); it draws on the temperature panel as a dash-dot line. Outside sensors' Live cards show it too, and it's in `/metrics` (`sensorpush_wetbulb_fahrenheit`), every history sample (`wetbulb`), the CSV (last column) and the MQTT state, where Home Assistant gets a *Wet bulb* entity per sensor.
+
+It's solved from the psychrometer equation (WMO-No. 8, ventilated psychrometer) by bisection between the dew point and the air temperature:
+
+- e = RH/100 · e<sub>s</sub>(T), with e<sub>s</sub> the same Magnus saturation pressure as above, over water
+- e = e<sub>s</sub>(T<sub>w</sub>) − A · p · (T − T<sub>w</sub>), A = 6.53×10⁻⁴ · (1 + 0.000944 T<sub>w</sub>) per °C
+
+**p is the sensor's own barometer** when it has one (HTP sensors report station pressure in inHg), and sea level (1013.25 hPa) otherwise; at 300 m the sea-level assumption reads about 0.1 °F high. Like Stull's formula, the NWS and Open-Meteo, it is computed over water at all temperatures. It matches psychrometric tables (20 °C at 50% RH: 13.8 °C) where Stull's fit, quick as it is, can be off by up to 1 °C near freezing. Hourly and daily points are the mean of each reading's own wet bulb; an hour aggregated before 1.6.0 is worked out from its averages.
 
 ### Analytics
 
@@ -173,9 +185,9 @@ To rotate a UI-managed token: Settings → Security → **Rotate token**. Existi
 | GET | `/` | sensors list (JSON) or Explorer UI (HTML); JSON response includes `oldestReadingTs` so the Stats YoY toggle knows whether ≥1y of data exists |
 | GET | `/gateways` | per-gateway status; optional `?range=Xd` adds uptime % + primary-sensor count |
 | GET | `/battery` | per-sensor battery voltage trend + projected days-until-replacement |
-| GET | `/:id/history?range=24h` | time series; ranges: `1h`, `2h`, `24h`, `7d`, `30d`, `90d`, `1yr` (h=raw, d=hourly avg, yr=daily avg); optional `endTs` anchors the window for the YoY overlay; optional `tz` (an IANA zone such as `America/New_York`) makes `yr` group by that zone's calendar days instead of UTC days (1.5.1). Each sample has `humidityRatio` (gr/lb) and `absHumidity` (g/m³) since 1.4.0 |
+| GET | `/:id/history?range=24h` | time series; ranges: `1h`, `2h`, `24h`, `7d`, `30d`, `90d`, `1yr` (h=raw, d=hourly avg, yr=daily avg); optional `endTs` anchors the window for the YoY overlay; optional `tz` (an IANA zone such as `America/New_York`) makes `yr` group by that zone's calendar days instead of UTC days (1.5.1). Each sample has `humidityRatio` (gr/lb) and `absHumidity` (g/m³) since 1.4.0, and `wetbulb` (°F) since 1.6.0 |
 | GET | `/:id/history/all?range=7d` | includes excluded points (data QA) |
-| GET | `/:id/history.csv?range=7d` | same data as `/history`, CSV with attachment disposition; `humidity_ratio_gr_lb` and `abs_humidity_g_m3` are the last two columns (1.4.0) |
+| GET | `/:id/history.csv?range=7d` | same data as `/history`, CSV with attachment disposition; `humidity_ratio_gr_lb` and `abs_humidity_g_m3` (1.4.0), then `wetbulb` (1.6.0), are the last columns |
 | GET | `/:id/gaps?range=7d` | missing windows + sparse hours + coverage %; each gap annotated with `gatewayOnline: true \| false \| null` |
 | PATCH | `/:id/readings/exclude` | toggle reading exclusion (auto-recomputes hourly bucket) |
 | PATCH | `/:id/hourly/exclude` | toggle hourly bucket exclusion |
