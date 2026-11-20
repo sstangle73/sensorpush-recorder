@@ -1,7 +1,7 @@
 import { backup } from 'node:sqlite';
 import { getToken, fetchSensors, fetchSamples, fetchGateways } from './sensorpush.js';
 import { fetchCurrentWeather, fetchHourlyWeather } from './weather.js';
-import { upsertSensors, insertReadings, recomputeHourlyAgg, getLatestTs, setLastPollTime, getLastPollTime, getGaps, upsertGateways, recordGatewayStatus, pruneGatewayStatus, pruneBatteryHistory, pruneNotificationLog, getUiSettings, getSensors, getGateways, insertOutdoorReadings, getLatestOutdoorTs, pruneReadingsOlderThan } from './db.js';
+import { upsertSensors, insertReadings, recomputeHourlyAgg, getLatestTs, setLastPollTime, getLastPollTime, getGaps, upsertGateways, recordGatewayStatus, pruneGatewayStatus, pruneBatteryHistory, pruneNotificationLog, getUiSettings, getSensors, getGateways, insertOutdoorReadings, getLatestOutdoorTs, pruneReadingsOlderThan, wetBulbF } from './db.js';
 import { connect as mqttConnect, publishReading, publishDiscovery, isConnected as mqttIsConnected } from './mqtt.js';
 import { runNotifications } from './notifications.js';
 
@@ -305,13 +305,17 @@ async function _poll(db, config) {
         _lastDiscoveryAt = Date.now();
       }
       const latestStmt = db.prepare(
-        `SELECT ts, temperature, humidity, dewpoint, vpd, battery_voltage
+        `SELECT ts, temperature, humidity, baro_pressure, dewpoint, vpd, battery_voltage
          FROM readings WHERE sensor_id = ? AND excluded = 0
          ORDER BY ts DESC LIMIT 1`,
       );
       for (const sensor of sensors) {
         const reading = latestStmt.get(sensor.id);
-        if (reading) publishReading(sensor, reading);
+        if (reading) {
+          reading.wetbulb = wetBulbF(reading.temperature, reading.humidity, reading.baro_pressure);
+          if (reading.wetbulb != null) reading.wetbulb = Math.round(reading.wetbulb * 100) / 100;
+          publishReading(sensor, reading);
+        }
       }
     } catch (err) {
       console.error('[poller] mqtt publish:', err.message);

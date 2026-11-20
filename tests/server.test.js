@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { createApp, _renderMetrics, UI_HASH } from '../server.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { openDb, upsertSensors, insertReadings, recomputeHourlyAgg, upsertGateways, recordGatewayStatus, insertOutdoorReadings, logNotification, dewPointF, grainsPerLb, absHumidityGm3 } from '../db.js';
+import { openDb, upsertSensors, insertReadings, recomputeHourlyAgg, upsertGateways, recordGatewayStatus, insertOutdoorReadings, logNotification, dewPointF, grainsPerLb, absHumidityGm3, wetBulbF } from '../db.js';
 import { vi } from 'vitest';
 
 let server, baseUrl, db;
@@ -1094,7 +1094,7 @@ describe('GET /:id/history.csv', () => {
     const r = await fetch(csvUrl + '/csv1/history.csv?range=24h');
     const text = await r.text();
     const header = text.split('\n')[0];
-    expect(header).toBe('ts,observed_iso,temperature,humidity,baro_pressure,dewpoint,vpd,humidity_ratio_gr_lb,abs_humidity_g_m3');
+    expect(header).toBe('ts,observed_iso,temperature,humidity,baro_pressure,dewpoint,vpd,humidity_ratio_gr_lb,abs_humidity_g_m3,wetbulb');
     // Two readings → two data rows
     expect(text.trim().split('\n').length).toBe(3);
     // Values from the seeded data should appear
@@ -1106,7 +1106,7 @@ describe('GET /:id/history.csv', () => {
     const r = await fetch(csvUrl + '/csv1/history.csv?range=7d');
     const text = await r.text();
     const header = text.split('\n')[0];
-    expect(header).toBe('ts,observed_iso,temperature,temp_min,temp_max,humidity,hum_min,hum_max,baro_pressure,dewpoint,vpd,humidity_ratio_gr_lb,abs_humidity_g_m3');
+    expect(header).toBe('ts,observed_iso,temperature,temp_min,temp_max,humidity,hum_min,hum_max,baro_pressure,dewpoint,vpd,humidity_ratio_gr_lb,abs_humidity_g_m3,wetbulb');
   });
 
   it('carries each reading\'s absolute humidity, from its own T and RH', async () => {
@@ -1653,6 +1653,9 @@ describe('GET /metrics (Prometheus exposition)', () => {
     expect(body).toMatch(/^sensorpush_humidity_percent\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} 48\.5$/m);
     expect(body).toMatch(/^sensorpush_dewpoint_fahrenheit\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} 50\.1$/m);
     expect(body).toMatch(/^sensorpush_vapor_pressure_deficit_kpa\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} 1\.05$/m);
+    expect(body).toMatch(/^# TYPE sensorpush_wetbulb_fahrenheit gauge$/m);
+    const wb = body.match(/^sensorpush_wetbulb_fahrenheit\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} ([\d.]+)$/m);
+    expect(Number(wb[1])).toBeCloseTo(wetBulbF(71.2, 48.5), 2);
     expect(body).toMatch(/^sensorpush_battery_volts\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} 2\.91$/m);
     expect(body).toMatch(/^sensorpush_rssi_dbm\{sensor_id="abc\.123",sensor_name="Crawlspace",sensor_type="HT1"\} -67$/m);
     expect(body).toMatch(/^sensorpush_last_reading_timestamp_seconds\{sensor_id="abc\.123"/m);

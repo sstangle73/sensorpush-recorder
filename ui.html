@@ -1499,6 +1499,33 @@ function ahValue(s, unit) {
   const dew = dewPointF(s.temperature, s.humidity) ?? s.dewpoint ?? null;
   return unit === 'gm3' ? absHumidityGm3(dew, s.temperature) : grainsPerLb(dew);
 }
+// Wet bulb, °F: the temperature a wet, ventilated thermometer settles at
+// (heat stress, evaporative cooling, snowmaking). Psychrometer equation
+// e = es(Tw) − A·p·(T − Tw), A = 6.53e-4·(1 + 0.000944·Tw) /°C, over water,
+// solved by bisection between the dew point and the air temperature. p is the
+// sensor's own barometer in inHg when it has one, else sea level. Matches
+// db.js wetBulbF() (tests/ui-psychro.test.js).
+function wetBulbF(tF, rh, pressureInHg) {
+  if (tF == null || rh == null || !isFinite(tF) || !isFinite(rh) || !(rh > 0)) return null;
+  const p  = pressureInHg != null && pressureInHg > 15 && pressureInHg < 35
+    ? pressureInHg * 33.8639 : 1013.25;
+  const tc = (tF - 32) * 5 / 9;
+  const es = c => 6.1094 * Math.exp(17.625 * c / (243.04 + c));
+  const e  = Math.min(rh, 100) / 100 * es(tc);
+  const f  = w => es(w) - 6.53e-4 * (1 + 0.000944 * w) * p * (tc - w) - e;
+  let lo = (dewPointF(tF, rh) - 32) * 5 / 9 - 0.5, hi = tc;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (f(mid) > 0) hi = mid; else lo = mid;
+  }
+  return ((lo + hi) / 2) * 9 / 5 + 32;
+}
+// A history sample carries the server's wetbulb; a live or outdoor sample is
+// computed here.
+function wbValue(s) {
+  if (!s) return null;
+  return s.wetbulb ?? wetBulbF(s.temperature, s.humidity, s.baroPressure);
+}
 // RH the air would have against a surface at surfaceF: what mold on a cold
 // wall or crawl space responds to (≥80% sustained), and ≥100% is condensation.
 function surfaceRh(dewF, surfaceF) {
@@ -1666,7 +1693,7 @@ const VGAP = 16; // gap between panels
 let _sensors   = {};
 let _selected  = new Set();
 // Which series per sensor are active: 'temp' | 'humidity' | 'pressure' |
-// 'dewpoint' | 'heatindex' | 'vpd' | 'absHumidity'
+// 'dewpoint' | 'heatindex' | 'wetbulb' | 'vpd' | 'absHumidity'
 let _series    = {};   // id → Set of active series names
 // The recorder reports °F, so absolute humidity defaults to gr/lb; the
 // viewer's pick is kept per browser.
@@ -2318,6 +2345,10 @@ function renderRtCard(id) {
   const vpd  = lastRaw?.vpd ?? null;
   const hi   = (s.temperature != null && s.humidity != null)
     ? heatIndex(s.temperature, s.humidity) : null;
+  // Wet bulb on outside sensors (1.6.0): the server's value for the latest
+  // reading, else worked out here.
+  const wb   = classifySensor(s.name).group === 'outside'
+    ? (s.wetbulb ?? wetBulbF(s.temperature, s.humidity, s.baroPressure)) : null;
   // Dewpoint depression — how close the air is to saturation. Drives the
   // "feels" descriptor; small spread = muggy / close to condensing.
   const spread = (s.temperature != null && dew != null) ? s.temperature - dew : null;
@@ -2374,6 +2405,7 @@ function renderRtCard(id) {
         ${dew != null ? `<span><span class="rt-dim">Dew</span> <b>${dew.toFixed(1)}°F</b></span>` : ''}
         ${feels != null ? `<span title="T − dewpoint spread: ${spread.toFixed(1)}°F. Small spread = air close to saturation."><span class="rt-dim">Feels</span> <b>${feels}</b> <span class="rt-dim">(Δ${spread.toFixed(0)}°F)</span></span>` : ''}
         ${hi != null ? `<span><span class="rt-dim">HI</span> <b>${hi.toFixed(1)}°F</b></span>` : ''}
+        ${wb != null ? `<span title="Wet bulb: the temperature a wet thermometer reaches, from temperature, humidity and pressure"><span class="rt-dim">Wet bulb</span> <b>${wb.toFixed(1)}°F</b></span>` : ''}
         ${vpd != null ? `<span><span class="rt-dim">VPD</span> <b>${vpd.toFixed(2)} kPa</b></span>` : ''}
       </div>
       <div class="rt-meta-line">
@@ -4742,6 +4774,9 @@ function renderSidebar() {
           <input type="checkbox" class="series-check" data-id="${esc(s.id)}" data-ser="heatindex" ${ser.has('heatindex')?'checked':''} onchange="toggleSeries(this)"> Heat index
         </label>
         <label class="series-row">
+          <input type="checkbox" class="series-check" data-id="${esc(s.id)}" data-ser="wetbulb" ${ser.has('wetbulb')?'checked':''} onchange="toggleSeries(this)"> Wet bulb
+        </label>
+        <label class="series-row">
           <input type="checkbox" class="series-check" data-id="${esc(s.id)}" data-ser="vpd" ${ser.has('vpd')?'checked':''} onchange="toggleSeries(this)"> VPD
         </label>` : ''}
         ${hasAlerts ? `<label class="series-row" style="margin-top:3px;border-top:1px solid var(--border);padding-top:5px">
@@ -4834,6 +4869,9 @@ function seriesAvailable(seriesType) {
   if (seriesType === 'heatindex') {
     return ids.some(id => (_chartData[id]?.samples || []).some(s => s.temperature != null && s.humidity != null));
   }
+  if (seriesType === 'wetbulb') {
+    return ids.some(id => (_chartData[id]?.samples || []).some(s => wbValue(s) != null));
+  }
   if (seriesType === 'vpd') {
     return ids.some(id => (_chartData[id]?.samples || []).some(s => s.vpd != null));
   }
@@ -4869,6 +4907,7 @@ function renderSeriesToggles() {
     { key: 'pressure',  label: 'Pressure' },
     { key: 'dewpoint',  label: 'Dew point' },
     { key: 'heatindex', label: 'Heat index' },
+    { key: 'wetbulb',   label: 'Wet bulb' },
     { key: 'vpd',       label: 'VPD' },
   ];
   const items = types.filter(t => seriesAvailable(t.key)).map(t => {
@@ -6277,14 +6316,16 @@ function renderChart() {
     (_chartData[id]?.samples||[]).some(s => s.dewpoint != null));
   const showHI    = entries.some(([id]) => (_series[id]||new Set()).has('heatindex') &&
     (_chartData[id]?.samples||[]).some(s => s.temperature != null && s.humidity != null));
+  const showWB    = entries.some(([id]) => (_series[id]||new Set()).has('wetbulb') &&
+    (_chartData[id]?.samples||[]).some(s => wbValue(s) != null));
   const showVPD   = entries.some(([id]) => (_series[id]||new Set()).has('vpd') &&
     (_chartData[id]?.samples||[]).some(s => s.vpd != null));
   const ahU       = _ahUnit, ahMeta = AH_UNITS[ahU];
   const ahOf      = s => ahValue(s, ahU);
   const showAH    = entries.some(([id]) => (_series[id]||new Set()).has('absHumidity') &&
     (_chartData[id]?.samples||[]).some(s => ahOf(s) != null));
-  // showTempPanel = anything that lives on the temp axis (including dewpoint/HI overlays)
-  const showTempPanel = showTemp || showDew || showHI;
+  // showTempPanel = anything that lives on the temp axis (including dewpoint/HI/wet-bulb overlays)
+  const showTempPanel = showTemp || showDew || showHI || showWB;
 
   // Active panels and their (normalized) share of the canvas height
   const panelFracs = panelFractions({
@@ -6371,6 +6412,12 @@ function renderChart() {
         for (const s of inViewSamples) {
           const hi = heatIndex(s.temperature, s.humidity);
           if (hi != null) allT.push(hi);
+        }
+      }
+      if (showWB && ser.has('wetbulb')) {
+        for (const s of inViewSamples) {
+          const wb = wbValue(s);
+          if (wb != null) allT.push(wb);
         }
       }
     }
@@ -6602,6 +6649,11 @@ function renderChart() {
         .map((s,i) => `${i?'L':'M'}${xp(s.ts*1000).toFixed(1)},${yTFn(heatIndex(s.temperature, s.humidity)).toFixed(1)}`).join('');
       if (hp) dataSvg += `<path d="${hp}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="1,3" opacity=".7"/>`;
     }
+    if (showWB && ser.has('wetbulb') && yTFn) {
+      const wp = incl.filter(s => wbValue(s) != null)
+        .map((s,i) => `${i?'L':'M'}${xp(s.ts*1000).toFixed(1)},${yTFn(wbValue(s)).toFixed(1)}`).join('');
+      if (wp) dataSvg += `<path d="${wp}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,2,1,2,1,2" opacity=".75"/>`;
+    }
     if (showVPD && ser.has('vpd') && yVFn) {
       const vp = incl.filter(s => s.vpd != null)
         .map((s,i) => `${i?'L':'M'}${xp(s.ts*1000).toFixed(1)},${yVFn(s.vpd).toFixed(1)}`).join('');
@@ -6726,6 +6778,7 @@ function renderChart() {
   if (showTemp && anyOn('temp'))           styleKey.push(`${keyLine('')} temperature`);
   if (showDew && anyOn('dewpoint'))        styleKey.push(`${keyLine('3,3', 1.5)} dew point`);
   if (showHI && anyOn('heatindex'))        styleKey.push(`${keyLine('1,3', 1.5)} heat index`);
+  if (showWB && anyOn('wetbulb'))          styleKey.push(`${keyLine('6,2,1,2,1,2', 1.5)} wet bulb`);
   if (showHum && anyOn('humidity'))        styleKey.push(`${keyLine('5,3', 1.5, .65)} humidity`);
   if (showAH && anyOn('absHumidity'))      styleKey.push(`${keyLine('8,3,2,3', 1.75)} abs. humidity`);
   if (showBaro && anyOn('pressure', s => s.some(x => x.baroPressure != null))) styleKey.push(`${keyLine('', 1.5, .55)} pressure`);
@@ -6782,6 +6835,8 @@ function renderChart() {
       const dp   = near.dewpoint     != null ? 'dp ' + near.dewpoint.toFixed(1) + '°' : null;
       const hi_  = ser.has('heatindex') ? heatIndex(near.temperature, near.humidity) : null;
       const hi   = hi_ != null ? 'hi ' + hi_.toFixed(1) + '°' : null;
+      const wb_  = ser.has('wetbulb') ? wbValue(near) : null;
+      const wb   = wb_ != null ? 'wb ' + wb_.toFixed(1) + '°' : null;
       const vpd  = near.vpd          != null ? 'vpd ' + near.vpd.toFixed(2) : null;
       const ahV  = ahOf(near);
       const ah   = ahV != null ? ahV.toFixed(ahMeta.digits) + ' ' + ahMeta.label : null;
@@ -6793,6 +6848,7 @@ function renderChart() {
         ser.has('pressure')  && baro,
         ser.has('dewpoint')  && dp,
         ser.has('heatindex') && hi,
+        ser.has('wetbulb')   && wb,
         ser.has('vpd')       && vpd,
       ].filter(Boolean).join(' · ') || '—';
       rows.push({

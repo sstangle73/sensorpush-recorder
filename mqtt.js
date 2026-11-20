@@ -1,8 +1,8 @@
 // Optional MQTT publisher for Home Assistant integration. Publish-only:
 // after each successful poll we emit per-sensor state JSON; we also publish
 // Home Assistant MQTT discovery configs so each sensor shows up grouped as
-// one device with five entities (temperature, humidity, dewpoint, vpd,
-// battery voltage). No subscriber, no queue — a dropped publish is fine,
+// one device with six entities (temperature, humidity, dewpoint, vpd,
+// wet bulb, battery voltage). No subscriber, no queue — a dropped publish is fine,
 // the authoritative copy lives in SQLite.
 //
 // Activation is purely env-driven: when MQTT_URL is unset, `connect()` is a
@@ -25,13 +25,14 @@ let _client    = null;
 let _connected = false;
 let _settings  = null;
 
-// Five HA discovery entities per sensor. value_key defaults to key when the
+// Six HA discovery entities per sensor. value_key defaults to key when the
 // metric name in the state JSON matches the HA discovery entity slug.
 const METRICS = [
   { key: 'temperature', name: 'Temperature', device_class: 'temperature', unit: '°F' },
   { key: 'humidity',    name: 'Humidity',    device_class: 'humidity',    unit: '%'  },
   { key: 'dewpoint',    name: 'Dewpoint',    device_class: 'temperature', unit: '°F' },
   { key: 'vpd',         name: 'VPD',         device_class: null,          unit: 'kPa' },
+  { key: 'wetbulb',     name: 'Wet bulb',    device_class: 'temperature', unit: '°F' },
   { key: 'battery',     name: 'Battery',     device_class: 'voltage',     unit: 'V', value_key: 'battery_voltage' },
 ];
 
@@ -89,6 +90,7 @@ export function publishReading(sensor, reading) {
     humidity:        reading?.humidity        ?? null,
     dewpoint:        reading?.dewpoint        ?? null,
     vpd:             reading?.vpd             ?? null,
+    wetbulb:         reading?.wetbulb         ?? null,
     battery_voltage: reading?.battery_voltage ?? sensor.batteryVoltage ?? null,
     rssi:            sensor.rssi              ?? null,
     last_seen:       reading?.ts              ?? null,

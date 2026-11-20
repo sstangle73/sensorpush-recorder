@@ -37,6 +37,7 @@ const READING = {
   humidity:        48.5,
   dewpoint:        50.1,
   vpd:             1.05,
+  wetbulb:         59.9,
   battery_voltage: 2.9,
 };
 
@@ -149,6 +150,7 @@ describe('publishReading — state topic and payload', () => {
       humidity:        48.5,
       dewpoint:        50.1,
       vpd:             1.05,
+      wetbulb:         59.9,
       battery_voltage: 2.9,
       rssi:            -67,
       last_seen:       1_700_000_000,
@@ -175,7 +177,7 @@ describe('publishReading — state topic and payload', () => {
     publishReading({ id: 's1' }, { ts: 100 });
     const body = JSON.parse(mockClient.publish.mock.calls[0][1]);
     expect(body).toEqual({
-      temperature: null, humidity: null, dewpoint: null, vpd: null,
+      temperature: null, humidity: null, dewpoint: null, vpd: null, wetbulb: null,
       battery_voltage: null, rssi: null, last_seen: 100,
     });
   });
@@ -192,15 +194,16 @@ describe('publishDiscovery — HA configs', () => {
     handlers.connect();
   });
 
-  it('publishes five discovery messages per sensor (one per metric)', () => {
+  it('publishes six discovery messages per sensor (one per metric)', () => {
     publishDiscovery([SENSOR]);
-    expect(mockClient.publish).toHaveBeenCalledTimes(5);
+    expect(mockClient.publish).toHaveBeenCalledTimes(6);
     const topics = mockClient.publish.mock.calls.map(c => c[0]);
     expect(topics).toEqual([
       'homeassistant/sensor/abc.123_temperature/config',
       'homeassistant/sensor/abc.123_humidity/config',
       'homeassistant/sensor/abc.123_dewpoint/config',
       'homeassistant/sensor/abc.123_vpd/config',
+      'homeassistant/sensor/abc.123_wetbulb/config',
       'homeassistant/sensor/abc.123_battery/config',
     ]);
     for (const [, , opts] of mockClient.publish.mock.calls) {
@@ -241,10 +244,19 @@ describe('publishDiscovery — HA configs', () => {
 
   it('battery config maps to value_json.battery_voltage (not value_json.battery)', () => {
     publishDiscovery([SENSOR]);
-    const battery = JSON.parse(mockClient.publish.mock.calls[4][1]);
+    const battery = JSON.parse(mockClient.publish.mock.calls[5][1]);
     expect(battery.value_template).toBe('{{ value_json.battery_voltage }}');
     expect(battery.device_class).toBe('voltage');
     expect(battery.unit_of_measurement).toBe('V');
+  });
+
+  it('wet bulb is a °F temperature read from value_json.wetbulb', () => {
+    publishDiscovery([SENSOR]);
+    const wb = JSON.parse(mockClient.publish.mock.calls[4][1]);
+    expect(wb).toMatchObject({
+      name: 'Wet bulb', value_template: '{{ value_json.wetbulb }}',
+      device_class: 'temperature', unit_of_measurement: '°F',
+    });
   });
 
   it('omits device_class for VPD (no HA-standard class)', () => {
@@ -254,9 +266,9 @@ describe('publishDiscovery — HA configs', () => {
     expect(vpd.unit_of_measurement).toBe('kPa');
   });
 
-  it('publishes 5×N messages for N sensors', () => {
+  it('publishes 6×N messages for N sensors', () => {
     publishDiscovery([SENSOR, { id: 's2', name: 'Attic' }]);
-    expect(mockClient.publish).toHaveBeenCalledTimes(10);
+    expect(mockClient.publish).toHaveBeenCalledTimes(12);
   });
 
   it('honors a custom MQTT_DISCOVERY_PREFIX', () => {
@@ -271,8 +283,8 @@ describe('publishDiscovery — HA configs', () => {
 
   it('skips entries without an id rather than crashing', () => {
     publishDiscovery([{ name: 'no id here' }, SENSOR]);
-    // only SENSOR's 5 publishes
-    expect(mockClient.publish).toHaveBeenCalledTimes(5);
+    // only SENSOR's 6 publishes
+    expect(mockClient.publish).toHaveBeenCalledTimes(6);
   });
 
   it('ignores non-array input', () => {
