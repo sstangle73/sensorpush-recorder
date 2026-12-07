@@ -59,6 +59,9 @@ test:
 # for Fly to pull anonymously.
 publish-image:
   stage: publish
+  # docker:dind needs a privileged container: only the cloud runner's dind pool
+  # (a fresh machine per job) runs those; the untagged pool is unprivileged.
+  tags: [dind]
   image: public.ecr.aws/docker/library/docker:29
   services:
     # The alias keeps the service's host name `docker`, which the client image's
